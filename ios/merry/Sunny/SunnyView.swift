@@ -80,10 +80,22 @@ struct SunnyView: View {
 
     /// Screenshots: `-UITestSunny detail` opens the first card's sheet,
     /// `-UITestSunny decided` decides two fixture cards and shows the list.
+    /// Also runs against a test Planner given as `-sunnyPlannerURL <url>`.
     private func runScreenshotHook() async {
         let args = ProcessInfo.processInfo.arguments
-        guard args.contains("-SunnyFixture"), let i = args.firstIndex(of: "-UITestSunny"), i + 1 < args.count else { return }
+        guard args.contains("-SunnyFixture") || args.contains("-" + SunnyStore.plannerURLKey), let i = args.firstIndex(of: "-UITestSunny"), i + 1 < args.count else { return }
         switch args[i + 1] {
+        case "quiet": filter = .quiet
+        case "quiet-archived":
+            filter = .quiet
+            if let q = sunny.pending(.quiet).first { decide(.archive, q) }
+        case "quiet-undo":
+            filter = .quiet
+            if let q = sunny.pending(.quiet).first, await sunny.perform(.archive, on: q) { sunny.unmark(q) }
+        case "quiet-detail":
+            if let q = sunny.pending(.quiet).first { _ = await sunny.perform(.archive, on: q) }
+            showingDecided = true
+            detail = sunny.decided.first { $0.item.kind == .quiet }?.item
         case "detail": detail = deck.first
         case "daynote": showingDayNote = true
         case "saiddone": filter = .done
@@ -283,6 +295,7 @@ struct SunnyView: View {
         case .approve: return "Approve"
         case .complete: return "Complete"
         case .kill: return "Kill"
+        case .archive: return "Archive"
         case .keep: return "Keep"
         case .file: return "File in wiki"
         default: return "Answer"
@@ -403,6 +416,7 @@ struct SunnyView: View {
         case "approve", "keep": .green
         case "redo", "kill": .red
         case "look", "merge": Theme.c.attention
+        case _ where text.hasSuffix(" days"): Theme.c.attention
         default: .secondary
         }
         return Text(text.uppercased())
@@ -418,20 +432,30 @@ struct SunnyView: View {
         if let error = sunny.error {
             toast(error, icon: "exclamationmark.triangle.fill", tint: .red) { sunny.error = nil }
         } else if let last = lastDone {
-            // Goes away by itself: the Decided chip keeps the record.
-            toast("\(last.outcome.capitalized): \(last.item.title)", icon: "checkmark.circle.fill", tint: .green) { lastDone = nil }
+            // Goes away by itself: the Decided chip keeps the record. An
+            // archive takes many tasks in one swipe, so it offers Undo.
+            let archived = last.outcome == SunnyAction.archive.outcome
+            toast("\(last.outcome.capitalized): \(last.item.title)", icon: "checkmark.circle.fill", tint: .green,
+                  undo: archived ? { sunny.unmark(last.item); lastDone = nil } : nil) { lastDone = nil }
                 .task(id: last.item.id) {
-                    try? await Task.sleep(for: .seconds(2.5))
+                    try? await Task.sleep(for: .seconds(archived ? 6 : 2.5))
                     withAnimation(.easeOut(duration: 0.2)) { lastDone = nil }
                 }
         }
     }
 
-    private func toast(_ text: String, icon: String, tint: Color, dismiss: @escaping () -> Void) -> some View {
+    private func toast(_ text: String, icon: String, tint: Color, undo: (() -> Void)? = nil, dismiss: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon).foregroundStyle(tint)
             Text(text).font(.footnote).lineLimit(2)
             Spacer(minLength: 4)
+            if let undo {
+                Button(action: undo) {
+                    Text("Undo").font(.footnote.weight(.semibold)).frame(minWidth: 44, minHeight: 32).contentShape(Rectangle())
+                }
+                .buttonStyle(PressScale())
+                .foregroundStyle(Theme.c.accent)
+            }
             Button(action: dismiss) { Image(systemName: "xmark").font(.caption.weight(.bold)) }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
@@ -502,7 +526,7 @@ struct SunnyView: View {
     private var doneState: some View {
         VStack(spacing: 12) {
             SunnyBadge(size: 72)
-            Text(filter == nil ? "All decided" : "No \(filter!.label.lowercased()) left")
+            Text(filter == nil ? "All decided" : (filter == .quiet ? "No quiet work left" : "No \(filter!.label.lowercased()) left"))
                 .font(.title3.weight(.semibold))
             if let d = sunny.digest {
                 Text(d.headline).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -533,6 +557,7 @@ struct SunnyView: View {
         case .question: return nil
         case .done: return .complete
         case .review: return .approve
+        case .quiet: return .archive
         case .stale: return item.verdict == "kill" ? .kill : .keep
         case .proposal: return .keep
         case .find: return .file
@@ -571,6 +596,12 @@ struct SunnyView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading) }
+            }
+            if item.kind == .quiet {
+                Text("Archive hides these until you restore them. Backlog takes them off their day and asks again in a month. Keep asks again in two weeks.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             if item.kind == .question || redoing {
                 HStack(alignment: .bottom, spacing: 8) {
@@ -628,6 +659,12 @@ struct SunnyView: View {
                         fieldFocused = redoing
                     }
                     action("Approve", icon: "checkmark", style: .primary) { decide(.approve, item) }
+                case .quiet:
+                    // Four across: text only.
+                    action("Later", icon: nil, style: .quiet) { decide(.later, item) }
+                    action("Keep", icon: nil, style: .quiet) { decide(.keep, item) }
+                    action("Backlog", icon: nil, style: .quiet) { decide(.backlog, item) }
+                    action("Archive", icon: nil, style: .primary) { decide(.archive, item) }
                 case .stale:
                     action("Later", icon: "clock", style: .quiet) { decide(.later, item) }
                     action("Keep", icon: "tray", style: .quiet) { decide(.keep, item) }
@@ -840,7 +877,9 @@ struct SunnyDetailSheet: View {
                         }
                         .buttonStyle(PressScale())
                         .foregroundStyle(.primary)
-                        Text("This only brings the card back. What was already saved to the Planner stays.")
+                        Text(decision?.restores == true
+                             ? "This brings the card back and takes its tasks out of the archive."
+                             : "This only brings the card back. What was already saved to the Planner stays.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }

@@ -84,7 +84,7 @@ final class SunnyStore: ObservableObject {
         isLoading = true
         defer { isLoading = false }
         do {
-            let data = try await planner("GET", "sunny/deck", nil)
+            let data = try await planner("GET", "sunny/deck", nil, query: ["quiet": "1"])
             let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             guard let deck = obj?["data"] as? [String: Any] else {
                 error = "No digest yet. Sunny publishes one after its 04:30 run."
@@ -182,7 +182,8 @@ final class SunnyStore: ObservableObject {
             deferred.removeAll { $0 == item.id }
             deferred.append(item.id)
             if !isFixture {
-                // Nothing is written for "later", so a failure only loses the order.
+                // A failure loses the order, and on quiet work the fresh week
+                // before it archives itself; the card is back tomorrow either way.
                 _ = try? await planner("POST", "sunny/decisions", ["date": date, "itemId": item.id, "action": "later", "source": "merry"])
             }
             return true
@@ -211,14 +212,17 @@ final class SunnyStore: ObservableObject {
         }
     }
 
-    /// Brings a card back on every device. The Planner writes stay.
+    /// Brings a card back on every device. The Planner writes stay, except
+    /// that archived tasks are restored: Merry has no archive to do it from.
     func unmark(_ item: SunnyItem) {
         guard let date = digest?.date, let outcome = handled[item.id] else { return }
+        let restore = SunnyDecision(item: item, outcome: outcome, note: nil).restores
         let note = notes[item.id], source = sources[item.id]
         handled[item.id] = nil
         if isFixture { return }
         Task {
             do {
+                if restore { try await planner("POST", "tasks/batch/shelve", ["ids": item.taskIds, "to": "restore"]) }
                 try await planner("DELETE", "sunny/decisions", nil, query: ["date": date, "itemId": item.id])
             } catch {
                 handled[item.id] = outcome

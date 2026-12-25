@@ -17,6 +17,13 @@ struct SunnyDigest: Decodable, Equatable {
         let title: String; let why: String; let created: Bool; let skipped: String?; let taskId: String?
     }
 
+    /// Work that stopped moving: a project, a feature inside one, or loose tasks.
+    struct Quiet: Decodable, Equatable {
+        struct Item: Decodable, Equatable { let id: String; let title: String; let agentStatus: String? }
+        let key: String; let level: String; let projectTitle: String; let name: String
+        let days: Int; let why: String; let tasks: [Item]
+    }
+
     /// One thing from a day note and what Sunny did with it.
     struct NoteLine: Decodable, Equatable {
         let noteId: String; let date: String; let kind: String; let text: String; let taskId: String?; let title: String?
@@ -30,6 +37,7 @@ struct SunnyDigest: Decodable, Equatable {
     let unblocked: [Unblocked]?
     let review: [Review]
     let stale: [Stale]?
+    let quiet: [Quiet]?
     let finds: [Find]?
     let proposed: [Proposed]?
     let dayNotes: [NoteLine]?
@@ -70,6 +78,11 @@ struct SunnyDigest: Decodable, Equatable {
         let order = ["redo": 0, "look": 1, "approve": 2]
         out += review.sorted { (order[$0.verdict] ?? 3) < (order[$1.verdict] ?? 3) }
             .map { SunnyItem(kind: .review, key: $0.taskId, title: $0.title, verdict: $0.verdict, detail: $0.line, taskId: $0.taskId) }
+        out += (quiet ?? []).filter { !$0.tasks.isEmpty }.map { q in
+            SunnyItem(kind: .quiet, key: q.key, title: "\(q.projectTitle): \(q.level == "project" ? "the whole project" : q.name)",
+                      verdict: "\(q.days) days", detail: q.why, lines: q.tasks.map(\.title),
+                      caption: "\(q.tasks.count) task\(q.tasks.count > 1 ? "s" : "")", taskIds: q.tasks.map(\.id))
+        }
         out += (stale ?? []).filter { $0.verdict != "keep" }
             .map { SunnyItem(kind: .stale, key: $0.taskId, title: $0.title, verdict: $0.verdict, detail: $0.reason, taskId: $0.taskId) }
         out += (proposed ?? []).compactMap { p in
@@ -87,13 +100,14 @@ struct SunnyDigest: Decodable, Equatable {
 
 struct SunnyItem: Identifiable, Equatable {
     enum Kind: String, CaseIterable, Identifiable {
-        case question, done, review, stale, proposal, find
+        case question, done, review, quiet, stale, proposal, find
         var id: String { rawValue }
         var label: String {
             switch self {
             case .question: return "Questions"
             case .done: return "Said done"
             case .review: return "Review"
+            case .quiet: return "Gone quiet"
             case .stale: return "Stale"
             case .proposal: return "Proposals"
             case .find: return "Finds"
@@ -104,6 +118,7 @@ struct SunnyItem: Identifiable, Equatable {
             case .question: return "Question"
             case .done: return "You said it's done"
             case .review: return "Review"
+            case .quiet: return "Gone quiet"
             case .stale: return "Stale task"
             case .proposal: return "Proposed task"
             case .find: return "Research find"
@@ -114,6 +129,7 @@ struct SunnyItem: Identifiable, Equatable {
             case .question: return "questionmark.bubble"
             case .done: return "mic"
             case .review: return "checkmark.seal"
+            case .quiet: return "moon.zzz"
             case .stale: return "hourglass"
             case .proposal: return "lightbulb"
             case .find: return "sparkle.magnifyingglass"
@@ -133,6 +149,8 @@ struct SunnyItem: Identifiable, Equatable {
     var taskId: String? = nil
     var ideaId: String? = nil
     var caption: String? = nil
+    /// The tasks a quiet card decides together.
+    var taskIds: [String] = []
 
     var id: String { "\(kind.rawValue):\(key)" }
 }
@@ -146,7 +164,8 @@ extension SunnyItem {
         self.init(kind: kind, key: key, title: title,
                   verdict: o["verdict"] as? String, detail: o["detail"] as? String,
                   lines: o["lines"] as? [String] ?? [], link: link.flatMap(URL.init(string:)), rawLink: link,
-                  taskId: o["taskId"] as? String, ideaId: o["ideaId"] as? String, caption: o["caption"] as? String)
+                  taskId: o["taskId"] as? String, ideaId: o["ideaId"] as? String, caption: o["caption"] as? String,
+                  taskIds: o["taskIds"] as? [String] ?? [])
     }
 }
 
@@ -172,8 +191,12 @@ enum SunnyAction: Equatable {
     /// A find becomes Marlin's own Planner task (the note is optional), and
     /// an agent files it in the wiki.
     case makeTask(String)
-    /// Leave it as it is.
+    /// Leave it as it is. On quiet work, don't ask again for two weeks.
     case keep
+    /// Hide quiet work everywhere until it is restored.
+    case archive
+    /// Keep quiet work open with no date; ask again in a month.
+    case backlog
     /// Delete one of Sunny's own proposals or finds.
     case drop
     /// Not now: move it to the back of the deck. Nothing is written.
@@ -201,13 +224,15 @@ enum SunnyAction: Equatable {
         case .makeTask: return "makeTask"
         case .keep: return "keep"
         case .drop: return "drop"
+        case .archive: return "archive"
+        case .backlog: return "backlog"
         case .later: return "later"
         }
     }
 
     /// The action an outcome word came from, for Merry's old local marks.
     static func wireName(forOutcome outcome: String) -> String? {
-        let all: [SunnyAction] = [.answer(""), .approve, .complete, .redo(""), .followUp(""), .kill, .file, .makeTask(""), .keep, .drop]
+        let all: [SunnyAction] = [.answer(""), .approve, .complete, .redo(""), .followUp(""), .kill, .file, .makeTask(""), .keep, .drop, .archive, .backlog]
         return all.first { $0.outcome == outcome }?.wireName
     }
 
@@ -223,6 +248,8 @@ enum SunnyAction: Equatable {
         case .file: return "filing in the wiki"
         case .makeTask: return "made a task"
         case .drop: return "dropped"
+        case .archive: return "archived"
+        case .backlog: return "moved to the backlog"
         case .later: return "later"
         }
     }
@@ -233,6 +260,8 @@ struct SunnyDecision: Identifiable, Equatable {
     let item: SunnyItem
     let outcome: String
     let note: String?
+    /// Putting it back also takes its tasks out of the archive.
+    var restores: Bool { item.kind == .quiet && outcome == SunnyAction.archive.outcome }
     /// Where it was decided: merry, web, mac.
     var source: String? = nil
     var id: String { item.id }
