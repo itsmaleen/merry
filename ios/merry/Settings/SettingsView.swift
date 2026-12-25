@@ -84,11 +84,11 @@ struct SettingsView: View {
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .font(.footnote.monospaced())
-                    Button("Reload the digest") { Task { await sunny.load() } }
+                    Button("Reload the deck") { Task { await sunny.load() } }
                 } header: {
                     Text("Sunny")
                 } footer: {
-                    Text("Where Sunny's morning digest is read from, and the Planner your decisions are written to. Leave empty for the mini. The Planner trusts this phone over Tailscale, so there is no key to enter.")
+                    Text("The Planner Sunny's deck is read from and your decisions go to; the digest address is only for the full page. Leave empty for the mini. The Planner trusts this phone over Tailscale, so there is no key to enter.")
                 }
 
                 Section("Quick Actions") {
