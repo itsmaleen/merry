@@ -63,7 +63,8 @@ struct SunnyView: View {
             DayNoteSheet().environmentObject(sunny)
         }
         .task {
-            if sunny.digest == nil { await sunny.load() }
+            // Every time, so cards decided on another device drop out.
+            await sunny.load()
             await runScreenshotHook()
         }
         // The dates on a card come from its Planner task; fetch as it surfaces.
@@ -470,7 +471,7 @@ struct SunnyView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(done.outcome.capitalized)
+                Text(done.outcome.capitalized + done.whereDecided)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.tertiary)
@@ -744,7 +745,7 @@ struct SunnyDetailSheet: View {
                 if let decision {
                     section(decision.note == nil ? "Decided" : (decision.outcome == "answered" ? "Your answer" : (decision.outcome == "follow-up sent" ? "Your follow-up" : "Your note"))) {
                         if let note = decision.note { prose(note) }
-                        Text(decision.outcome.capitalized + " today").font(.footnote).foregroundStyle(.secondary)
+                        Text(decision.outcome.capitalized + " today" + decision.whereDecided).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
 

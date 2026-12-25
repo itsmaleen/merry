@@ -1,9 +1,11 @@
 import Foundation
 import SwiftUI
 
-/// Loads Sunny's digest from the Wrinkles hub and writes decisions to the
-/// Planner API. The Planner trusts the owner's tailnet devices, so the phone
-/// gets a session from `/auth/trusted-session` with no key or password.
+/// Sunny's deck from the Planner API (`/sunny/deck`), shared with the web
+/// app and Planner.app: a card decided on one device is gone on all of them.
+/// The API makes the Planner writes for each decision. The Planner trusts the
+/// owner's tailnet devices, so the phone gets a session from
+/// `/auth/trusted-session` with no key or password.
 @MainActor
 final class SunnyStore: ObservableObject {
     static let digestURLKey = "sunnyDigestURL"
@@ -12,16 +14,20 @@ final class SunnyStore: ObservableObject {
     static let defaultPlannerURL = "http://ms-mac-mini.tail901772.ts.net:3579"
 
     @Published private(set) var digest: SunnyDigest?
+    /// Every card in digest order, as the API built them.
+    @Published private(set) var items: [SunnyItem] = []
     @Published private(set) var isLoading = false
     @Published var error: String?
-    /// Decisions made on this digest, by item id. Kept per digest date so a
-    /// relaunch doesn't show finished cards again.
+    /// Decisions on this digest, by item id, from the API plus this
+    /// session's own (shown at once, before the API answers).
     @Published private(set) var handled: [String: String] = [:]
-    /// Cards put off with "later" this session; they go to the back.
+    /// Cards put off with "later", in that order; they go to the back.
     @Published private(set) var deferred: [String] = []
     @Published private(set) var busy: Set<String> = []
     /// What Marlin typed with a decision (an answer, a redo note), by item id.
     @Published private(set) var notes: [String: String] = [:]
+    /// Where each decision was made (merry, web, mac), by item id.
+    @Published private(set) var sources: [String: String] = [:]
     /// The Planner task behind a card, by task id, once "Show more" asked.
     @Published private(set) var contexts: [String: SunnyTaskContext] = [:]
     @Published private(set) var contextErrors: [String: String] = [:]
@@ -32,6 +38,7 @@ final class SunnyStore: ObservableObject {
 
     private var token: String?
 
+    /// Only used to find the digest page when the API gives no URL.
     var digestURL: String {
         UserDefaults.standard.string(forKey: Self.digestURLKey).flatMap { $0.isEmpty ? nil : $0 } ?? Self.defaultDigestURL
     }
@@ -46,7 +53,7 @@ final class SunnyStore: ObservableObject {
 
     /// Undecided cards, put-off ones last.
     var pending: [SunnyItem] {
-        let open = (digest?.items ?? []).filter { handled[$0.id] == nil }
+        let open = items.filter { handled[$0.id] == nil }
         let later = Set(deferred)
         return open.filter { !later.contains($0.id) } + deferred.compactMap { id in open.first { $0.id == id } }
     }
@@ -56,12 +63,12 @@ final class SunnyStore: ObservableObject {
         return pending.filter { $0.kind == kind }
     }
 
-    var total: Int { digest?.items.count ?? 0 }
+    var total: Int { items.count }
 
     /// Cards already decided on this digest, in digest order.
     var decided: [SunnyDecision] {
-        (digest?.items ?? []).compactMap { item in
-            handled[item.id].map { SunnyDecision(item: item, outcome: $0, note: notes[item.id]) }
+        items.compactMap { item in
+            handled[item.id].map { SunnyDecision(item: item, outcome: $0, note: notes[item.id], source: sources[item.id]) }
         }
     }
 
@@ -69,34 +76,73 @@ final class SunnyStore: ObservableObject {
 
     func load() async {
         guard !isLoading else { return }
-        if let fixture = Self.fixtureDigest() { apply(fixture); return }
-        guard let url = URL(string: digestURL) else { error = "The digest URL is not valid."; return }
+        if let fixture = Self.fixtureDigest() {
+            digest = fixture
+            items = fixture.items
+            return
+        }
         isLoading = true
         defer { isLoading = false }
         do {
-            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            if (resp as? HTTPURLResponse)?.statusCode == 404 {
+            let data = try await planner("GET", "sunny/deck", nil)
+            let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            guard let deck = obj?["data"] as? [String: Any] else {
                 error = "No digest yet. Sunny publishes one after its 04:30 run."
                 return
             }
-            apply(try JSONDecoder().decode(SunnyDigest.self, from: data))
+            try apply(deck)
+            await carryOverLocalMarks()
             error = nil
         } catch {
-            self.error = "Couldn't load the digest: \(error.localizedDescription)"
+            self.error = "Couldn't load Sunny's deck: \(error.localizedDescription)"
         }
     }
 
-    private func apply(_ d: SunnyDigest) {
-        if d.date != digest?.date { deferred = [] }
+    private func apply(_ deck: [String: Any]) throws {
+        guard let raw = deck["digest"] else { throw SunnyError("the Planner sent no digest") }
+        var d = try JSONDecoder().decode(SunnyDigest.self, from: JSONSerialization.data(withJSONObject: raw))
+        d.serverHeadline = deck["headline"] as? String
         digest = d
-        handled = UserDefaults.standard.dictionary(forKey: handledKey(d.date)) as? [String: String] ?? [:]
-        notes = UserDefaults.standard.dictionary(forKey: notesKey(d.date)) as? [String: String] ?? [:]
+        items = (deck["items"] as? [[String: Any]] ?? []).compactMap(SunnyItem.init(api:))
+        var handled: [String: String] = [:], notes: [String: String] = [:], sources: [String: String] = [:]
+        for row in deck["decided"] as? [[String: Any]] ?? [] {
+            guard let id = (row["item"] as? [String: Any])?["id"] as? String, let outcome = row["outcome"] as? String else { continue }
+            handled[id] = outcome
+            if let n = row["note"] as? String, !n.isEmpty { notes[id] = n }
+            if let s = row["source"] as? String { sources[id] = s }
+        }
+        self.handled = handled
+        self.notes = notes
+        self.sources = sources
+        deferred = deck["later"] as? [String] ?? []
     }
 
-    private func handledKey(_ date: String) -> String { "sunnyHandled.\(date)" }
-    private func notesKey(_ date: String) -> String { "sunnyNotes.\(date)" }
+    /// Before the shared deck, Merry kept its decisions on the phone. Those
+    /// were already written to the Planner, so they go up record-only (no
+    /// writes) once, and the local copy is cleared.
+    private func carryOverLocalMarks() async {
+        guard let date = digest?.date else { return }
+        let key = "sunnyHandled.\(date)", notesKey = "sunnyNotes.\(date)"
+        guard let local = UserDefaults.standard.dictionary(forKey: key) as? [String: String], !local.isEmpty else { return }
+        let localNotes = UserDefaults.standard.dictionary(forKey: notesKey) as? [String: String] ?? [:]
+        var failed = false
+        for (id, outcome) in local where handled[id] == nil && items.contains(where: { $0.id == id }) {
+            guard let action = SunnyAction.wireName(forOutcome: outcome) else { continue }
+            do {
+                var body: [String: Any] = ["date": date, "itemId": id, "action": action, "source": "merry", "recordOnly": true]
+                if let n = localNotes[id] { body["note"] = n }
+                do { try await planner("POST", "sunny/decisions", body) }
+                catch let e as SunnyError where e.status == 409 { continue }
+                handled[id] = outcome
+                notes[id] = localNotes[id]
+                sources[id] = "merry"
+            } catch { failed = true }
+        }
+        if !failed {
+            UserDefaults.standard.removeObject(forKey: key)
+            UserDefaults.standard.removeObject(forKey: notesKey)
+        }
+    }
 
     // MARK: - Context
 
@@ -116,7 +162,7 @@ final class SunnyStore: ObservableObject {
     }
 
     /// `-SunnyFixture <path>` in the launch arguments loads a digest file
-    /// instead of the hub, for the simulator and screenshots.
+    /// instead of the API, for the simulator and screenshots.
     private static func fixtureDigest() -> SunnyDigest? {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "-SunnyFixture"), i + 1 < args.count,
@@ -128,181 +174,66 @@ final class SunnyStore: ObservableObject {
 
     // MARK: - Decisions
 
+    /// Decides a card. The API makes the Planner writes and records the
+    /// decision for every device.
     func perform(_ action: SunnyAction, on item: SunnyItem) async -> Bool {
+        guard let date = digest?.date else { return false }
         if action == .later {
             deferred.removeAll { $0 == item.id }
             deferred.append(item.id)
+            if !isFixture {
+                // Nothing is written for "later", so a failure only loses the order.
+                _ = try? await planner("POST", "sunny/decisions", ["date": date, "itemId": item.id, "action": "later", "source": "merry"])
+            }
             return true
         }
         busy.insert(item.id)
         defer { busy.remove(item.id) }
         do {
-            if !isFixture { try await write(action, item) }
+            if !isFixture {
+                var body: [String: Any] = ["date": date, "itemId": item.id, "action": action.wireName, "source": "merry"]
+                if let note = action.note { body["note"] = note }
+                let data = try await planner("POST", "sunny/decisions", body)
+                let reply = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["data"] as? [String: Any]
+                if let warning = reply?["warning"] as? String, !warning.isEmpty { self.error = warning }
+            }
             mark(item, action.outcome, note: action.note)
             if let id = item.taskId { contexts[id] = nil }
             return true
+        } catch let e as SunnyError where e.status == 409 {
+            // Decided on another device since this deck loaded.
+            self.error = e.message
+            await load()
+            return false
         } catch {
-            self.error = "\(action.outcome.capitalized) didn't save: \(error.localizedDescription)"
+            self.error = error.localizedDescription
             return false
         }
     }
 
-    /// Takes back the last local mark (the Planner write stays as it is).
+    /// Brings a card back on every device. The Planner writes stay.
     func unmark(_ item: SunnyItem) {
-        guard let date = digest?.date else { return }
+        guard let date = digest?.date, let outcome = handled[item.id] else { return }
+        let note = notes[item.id], source = sources[item.id]
         handled[item.id] = nil
-        UserDefaults.standard.set(handled, forKey: handledKey(date))
+        if isFixture { return }
+        Task {
+            do {
+                try await planner("DELETE", "sunny/decisions", nil, query: ["date": date, "itemId": item.id])
+            } catch {
+                handled[item.id] = outcome
+                notes[item.id] = note
+                sources[item.id] = source
+                self.error = "Couldn't put it back: \(error.localizedDescription)"
+            }
+        }
     }
 
     private func mark(_ item: SunnyItem, _ outcome: String, note: String?) {
-        guard let date = digest?.date else { return }
         handled[item.id] = outcome
         notes[item.id] = note
+        sources[item.id] = "merry"
         deferred.removeAll { $0 == item.id }
-        UserDefaults.standard.set(handled, forKey: handledKey(date))
-        UserDefaults.standard.set(notes, forKey: notesKey(date))
-    }
-
-    private func write(_ action: SunnyAction, _ item: SunnyItem) async throws {
-        let stamp = Self.day.string(from: Date())
-        switch action {
-        case .answer(let text):
-            let id = try need(item.taskId)
-            let brief = try await currentBrief(id)
-            let added = "Marlin's answer (\(stamp), from Merry): \(text)"
-            try await planner("PATCH", "tasks/\(id)", [
-                "brief": [brief, added].compactMap { $0 }.joined(separator: "\n\n"),
-                "agentNeeds": [String](),
-                "agentActivity": "Answered from Merry",
-            ])
-        case .approve, .complete, .kill:
-            try await planner("PATCH", "tasks/\(try need(item.taskId))", ["completedAt": ISO8601DateFormatter().string(from: Date())])
-        case .redo(let note):
-            let id = try need(item.taskId)
-            let brief = try await currentBrief(id)
-            try await planner("PATCH", "tasks/\(id)", [
-                "brief": [brief, "Redo (\(stamp)): \(note)"].compactMap { $0 }.joined(separator: "\n\n"),
-                "agentStatus": "ready",
-                "agentActivity": "Sent back from Merry: \(note.prefix(80))",
-            ])
-        case .file:
-            try await fileFind(item, then: nil)
-        case .followUp(let note) where item.kind == .find:
-            try await fileFind(item, then: note)
-        case .makeTask(let note):
-            // The idea becomes Marlin's own task; filing it is a second,
-            // agent task so his stays his.
-            let id = try await taskForFind(item)
-            if !note.isEmpty {
-                let data = try await planner("GET", "tasks/\(id)", nil)
-                let task = (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["data"] as? [String: Any]
-                let notes = (task?["notes"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                try await planner("PATCH", "tasks/\(id)", ["notes": [notes, "Marlin (\(stamp), from Merry): \(note)"].compactMap { $0 }.joined(separator: "\n\n")])
-            }
-            let filing = try await planner("POST", "tasks", [
-                "title": String("File in the wiki: \(item.title)".prefix(480)),
-                "notes": findNotes(item),
-                "mode": "agent",
-                "brief": filingBrief(item, then: nil),
-                "agentNeeds": [String](),
-            ])
-            if let fid = ((try JSONSerialization.jsonObject(with: filing) as? [String: Any])?["data"] as? [String: Any])?["id"] as? String {
-                await startAgent(fid)
-            }
-        case .followUp(let note):
-            let id = try need(item.taskId)
-            let brief = try await currentBrief(id)
-            try await planner("PATCH", "tasks/\(id)", [
-                "brief": [brief, "Follow-up (\(stamp), from Merry): \(note)"].compactMap { $0 }.joined(separator: "\n\n"),
-                "agentStatus": "ready",
-                "agentActivity": "Follow-up from Merry: \(note.prefix(260))",
-            ])
-            await startAgent(id)
-        case .drop:
-            if item.kind == .find, let idea = item.ideaId {
-                try await planner("DELETE", "ideas/\(idea)", nil)
-            } else if item.kind == .proposal {
-                try await planner("DELETE", "tasks/\(try need(item.taskId))", nil)
-            }
-        case .keep, .later:
-            break
-        }
-    }
-
-    /// Starts the task's agent on the desktop. What was written is saved
-    /// either way; when the desktop is full or off the task stays ready.
-    private func startAgent(_ id: String) async {
-        do {
-            try await planner("POST", "tasks/\(id)/agent/start", nil)
-        } catch {
-            self.error = "Saved, but the agent didn't start: \(error.localizedDescription) It stays ready in the Planner."
-        }
-    }
-
-    /// The Planner task for a find: its idea promoted (the same task every
-    /// time), or a new task when the find never reached the Ideas board.
-    private func taskForFind(_ item: SunnyItem) async throws -> String {
-        let data: Data
-        let path: [String]
-        if let idea = item.ideaId {
-            data = try await planner("POST", "ideas/\(idea)/promote", [String: Any]())
-            path = ["data", "task", "id"]
-        } else {
-            data = try await planner("POST", "tasks", ["title": String(item.title.prefix(480)), "notes": findNotes(item)])
-            path = ["data", "id"]
-        }
-        var node: Any? = try JSONSerialization.jsonObject(with: data)
-        for key in path { node = (node as? [String: Any])?[key] }
-        guard let id = node as? String else { throw SunnyError("the Planner sent no task for this find") }
-        return id
-    }
-
-    /// Keep or follow up on a find: its task becomes agent work that files
-    /// the source in the wiki (and then does `then`), and starts.
-    private func fileFind(_ item: SunnyItem, then: String?) async throws {
-        let id = try await taskForFind(item)
-        try await planner("PATCH", "tasks/\(id)", [
-            "mode": "agent",
-            "brief": filingBrief(item, then: then),
-            "agentNeeds": [String](),
-            "agentStatus": "ready",
-            "agentActivity": String((then.map { "Follow-up from Merry: \($0)" } ?? "Kept from Merry: file it in the wiki").prefix(290)),
-        ])
-        await startAgent(id)
-    }
-
-    private func findNotes(_ item: SunnyItem) -> String {
-        [item.rawLink, item.caption, item.detail.map { "Why: \($0)" }, item.lines.first].compactMap { $0 }.joined(separator: "\n\n")
-    }
-
-    private func filingBrief(_ item: SunnyItem, then: String?) -> String {
-        var parts = [
-            "File this source in the Wrinkles wiki, following the ingest workflow in the wiki's CLAUDE.md: fetch \(item.rawLink ?? item.title), save a copy under raw/, write its source summary in wiki/articles/, update the pages it touches, and add it to INDEX.md and log.md.",
-            "Sunny found it overnight\(item.caption.map { " for the interest \"\($0)\"" } ?? ""). \(item.detail.map { "Why it matters: \($0)" } ?? "") \(item.lines.first ?? "")",
-            "Done means the article exists and is linked from INDEX.md. Put the article's slug in the task notes. Don't publish anything publicly.",
-        ]
-        if let then {
-            parts.append("Follow-up (\(Self.day.string(from: Date())), from Merry): after filing it, \(then)")
-        }
-        return String(parts.joined(separator: "\n\n").prefix(4800))
-    }
-
-    private static let day: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
-    private func need(_ id: String?) throws -> String {
-        guard let id else { throw SunnyError("this card has no Planner task") }
-        return id
-    }
-
-    private func currentBrief(_ id: String) async throws -> String? {
-        let data = try await planner("GET", "tasks/\(id)", nil)
-        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        let task = obj?["data"] as? [String: Any]
-        return (task?["brief"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 
     // MARK: - Day notes
@@ -375,7 +306,7 @@ final class SunnyStore: ObservableObject {
         guard (200..<300).contains(status) else {
             let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
                 .flatMap { ($0["error"] as? [String: Any])?["message"] as? String ?? $0["message"] as? String }
-            throw SunnyError(msg ?? "the Planner answered \(status)")
+            throw SunnyError(msg ?? "the Planner answered \(status)", status: status)
         }
         return data
     }
@@ -394,6 +325,8 @@ final class SunnyStore: ObservableObject {
 
 struct SunnyError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    /// The HTTP status when the Planner refused; 409 means already decided.
+    var status: Int? = nil
+    init(_ message: String, status: Int? = nil) { self.message = message; self.status = status }
     var errorDescription: String? { message }
 }

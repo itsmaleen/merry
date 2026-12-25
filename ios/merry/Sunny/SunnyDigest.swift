@@ -36,9 +36,13 @@ struct SunnyDigest: Decodable, Equatable {
     let costUsd: Double?
     let errors: [String]?
     let dry: Bool?
+    /// The headline the API worked out (it also counts agent sessions and
+    /// the Sunday review); set after decoding.
+    var serverHeadline: String? = nil
 
     /// Same wording as `headline()` in digest.ts.
     var headline: String {
+        if let serverHeadline { return serverHeadline }
         var parts: [String] = []
         if !questions.isEmpty { parts.append("\(questions.count) question\(questions.count > 1 ? "s" : "") for you") }
         if !review.isEmpty { parts.append("\(review.count) to review") }
@@ -49,6 +53,8 @@ struct SunnyDigest: Decodable, Equatable {
         return parts.isEmpty ? "Nothing needs you this morning" : parts.joined(separator: ", ")
     }
 
+    /// The cards for a fixture digest. Live, the API builds them
+    /// (`deckItems` in the Planner's services/sunny-deck.ts).
     /// Everything that asks for a decision, in the order to make them:
     /// questions first (they unblock agents), then open tasks a day note
     /// said are finished, then the review pile worst first, then Sunny's kill and merge suggestions, proposals and finds.
@@ -131,6 +137,19 @@ struct SunnyItem: Identifiable, Equatable {
     var id: String { "\(kind.rawValue):\(key)" }
 }
 
+extension SunnyItem {
+    /// A card as `GET /sunny/deck` sends it.
+    init?(api o: [String: Any]) {
+        guard let kind = (o["kind"] as? String).flatMap(Kind.init(rawValue:)),
+              let key = o["key"] as? String, let title = o["title"] as? String else { return nil }
+        let link = o["link"] as? String
+        self.init(kind: kind, key: key, title: title,
+                  verdict: o["verdict"] as? String, detail: o["detail"] as? String,
+                  lines: o["lines"] as? [String] ?? [], link: link.flatMap(URL.init(string:)), rawLink: link,
+                  taskId: o["taskId"] as? String, ideaId: o["ideaId"] as? String, caption: o["caption"] as? String)
+    }
+}
+
 /// What a decision does. Each case names the Planner write it makes, so the
 /// store's switch is the whole contract.
 enum SunnyAction: Equatable {
@@ -169,6 +188,29 @@ enum SunnyAction: Equatable {
         }
     }
 
+    /// The action's name in `POST /sunny/decisions`.
+    var wireName: String {
+        switch self {
+        case .answer: return "answer"
+        case .approve: return "approve"
+        case .complete: return "complete"
+        case .redo: return "redo"
+        case .followUp: return "followUp"
+        case .kill: return "kill"
+        case .file: return "file"
+        case .makeTask: return "makeTask"
+        case .keep: return "keep"
+        case .drop: return "drop"
+        case .later: return "later"
+        }
+    }
+
+    /// The action an outcome word came from, for Merry's old local marks.
+    static func wireName(forOutcome outcome: String) -> String? {
+        let all: [SunnyAction] = [.answer(""), .approve, .complete, .redo(""), .followUp(""), .kill, .file, .makeTask(""), .keep, .drop]
+        return all.first { $0.outcome == outcome }?.wireName
+    }
+
     var outcome: String {
         switch self {
         case .answer: return "answered"
@@ -191,7 +233,18 @@ struct SunnyDecision: Identifiable, Equatable {
     let item: SunnyItem
     let outcome: String
     let note: String?
+    /// Where it was decided: merry, web, mac.
+    var source: String? = nil
     var id: String { item.id }
+
+    /// " in the Planner" when it was decided somewhere other than Merry.
+    var whereDecided: String {
+        switch source {
+        case nil, "merry": return ""
+        case "mac": return " on the Mac"
+        default: return " in the Planner"
+        }
+    }
 }
 
 /// The Planner task behind a card: what "Show more" adds to Sunny's one line.
